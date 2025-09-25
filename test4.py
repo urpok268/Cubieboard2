@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-Live ASR (Whisper), 3-секундные отрезки + большее перекрытие + онлайн-правка полного текста.
-
-Что нового:
-- Большее перекрытие: OVERLAP = 1.0 c (регулируй 0.7–1.2).
-- TokenTranscriptAggregator: собирает общий текст, аккуратно "переписывая" хвост на стыках чанков.
-- Выводим весь актуальный текст на экран, без записи в файл.
+Live ASR (Whisper) без torch: 3-секундные отрезки + защита от повторов, ускорение и тайминги.
 
 Зависимости (минимум):
-pip install numpy sounddevice torch transformers accelerate tokenizers sentencepiece protobuf
-# Рекомендуется для CPU:
-pip install faster-whisper
+  sudo apt install -y python3-venv python3-pip portaudio19-dev
+  python3 -m venv .venv && source .venv/bin/activate
+  pip install -U pip
+  pip install numpy sounddevice faster-whisper
+
+Примечания:
+- Этот вариант использует ТОЛЬКО faster-whisper (CTranslate2) и НЕ требует torch.
+- Для модели укажи одно из: "tiny" | "base" | "small" | путь к CTranslate2-модели
+  или репо с CTranslate2-моделью, напр. "Systran/faster-whisper-tiny".
 """
 
 import os
@@ -18,45 +19,38 @@ os.environ["TQDM_DISABLE"] = "1"
 
 import sys
 import time
-import re
 import queue
 import threading
 from typing import Optional, List
 
 import numpy as np
 import sounddevice as sd
-import torch
 
 # ===================== ПАРАМЕТРЫ =====================
 RATE = 16000
 CHANNELS = 1
 
-CHUNK_DURATION = 3.0     # строго 3 секунды
-OVERLAP        = 1.0     # БОЛЬШЕ перекрытие для автоисправлений (0.7–1.2 норм)
+CHUNK_DURATION = 3.0    # строго 3 секунды
+OVERLAP        = 0.5    # небольшое перекрытие
 
 BLOCKSIZE = int(RATE * 0.03)  # 30 мс блок захвата (20–40 мс ок)
 
-# Энерго-VAD (крутите при шуме)
-VAD_ENERGY_THRESHOLD = 0.015
+# Энерго-VAD
+VAD_ENERGY_THRESHOLD = 0.015   # подстрой в шуме 0.007–0.015
 VAD_MIN_SPEECH_RATIO = 0.22
 
 # Очередь/вывод
 PROC_QUEUE_MAX = 2
 PRINT_COOLDOWN = 0.6
 
-# Модель (HF id или локальный путь)
-MODEL_PATH = "AlanRobotics/whisper-tiny-ru"  # быстро на CPU; для точности на GPU попробуйте small-ru
+# Модель (имя размера Whisper или CTranslate2-модель)
+# Примеры:
+#   MODEL_PATH = "tiny"
+#   MODEL_PATH = "base"
+#   MODEL_PATH = "Systran/faster-whisper-tiny"
+MODEL_PATH = "tiny"  # быстро на CPU; для лучшей точности попробуй "base" (медленнее)
 
 # ===================== УТИЛИТЫ =====================
-def guess_base_id(model_id: str) -> str:
-    m = model_id.lower()
-    if "tiny" in m:   return "openai/whisper-tiny"
-    if "base" in m:   return "openai/whisper-base"
-    if "small" in m:  return "openai/whisper-small"
-    if "medium" in m: return "openai/whisper-medium"
-    if "large" in m:  return "openai/whisper-large-v3"
-    return "openai/whisper-tiny"
-
 def energy_vad_mask(x: np.ndarray, thr: float):
     return np.abs(x) > thr
 
@@ -99,8 +93,10 @@ def squash_repeats(text: str, max_word_repeat: int = 3, max_phrase_repeat: int =
     text = " ".join(comp)
 
     def collapse_phrase(seq: List[str], n: int, max_rep: int) -> List[str]:
-        if len(seq) < n: return seq
-        out, i = [], 0
+        if len(seq) < n:
+            return seq
+        out = []
+        i = 0
         while i < len(seq):
             out.extend(seq[i:i+n])
             reps = 0
@@ -117,92 +113,6 @@ def squash_repeats(text: str, max_word_repeat: int = 3, max_phrase_repeat: int =
     words = collapse_phrase(words, 2, max_phrase_repeat)
     words = collapse_phrase(words, 3, max_phrase_repeat)
     return " ".join(words)
-
-# ===================== НАКОПИТЕЛЬ С КОРРЕКЦИЯМИ =====================
-class TokenTranscriptAggregator:
-    """
-    Накапливает общий текст токенами и корректирует хвост на стыках чанков.
-    - Токенизация на слова и пунктуацию.
-    - Ищем максимально длинное совпадение "суффикс(текущий) == префикс(новый)" по нормализованным токенам.
-    - Если найдено >= MIN_OVERLAP_TOKENS — перезаписываем хвост и добавляем оставшиеся токены нового чанка.
-    - Иначе — просто дописываем новый чанк.
-    """
-    WORD_RE = re.compile(r"\w+|[^\w\s]", flags=re.UNICODE)
-
-    def __init__(self, min_overlap_tokens: int = 2, max_overlap_tokens: int = 60):
-        self.min_ol = min_overlap_tokens
-        self.max_ol = max_overlap_tokens
-        self.tokens: List[str] = []
-        self.lock = threading.Lock()
-
-    @staticmethod
-    def tokenize(s: str) -> List[str]:
-        # примитивная токенизация: слова (включая кириллицу) и одиночные знаки препинания
-        return TokenTranscriptAggregator.WORD_RE.findall(s)
-
-    @staticmethod
-    def norm_token(t: str) -> str:
-        return t.lower()
-
-    @staticmethod
-    def detokenize(tokens: List[str]) -> str:
-        # простая склейка: пробелы между словами, без пробела перед .,!?:;)
-        out = []
-        for i, tok in enumerate(tokens):
-            if i == 0:
-                out.append(tok)
-                continue
-            prev = tokens[i-1]
-            if tok in ".,!?:;)]}»" or prev in "([«":
-                # без пробела перед пунктуацией и после открывающих скобок/кавычек
-                out.append(tok)
-            else:
-                out.append(" " + tok)
-        return "".join(out)
-
-    def _find_overlap_len(self, tail_norm: List[str], new_norm: List[str]) -> int:
-        max_k = min(self.max_ol, len(tail_norm), len(new_norm))
-        for k in range(max_k, self.min_ol - 1, -1):
-            if tail_norm[-k:] == new_norm[:k]:
-                return k
-        return 0
-
-    def append(self, new_text: str) -> str:
-        toks = self.tokenize(new_text.strip())
-        if not toks:
-            return ""
-        # нормализованные токены для поиска совпадения
-        new_norm = [self.norm_token(t) for t in toks]
-
-        with self.lock:
-            if not self.tokens:
-                self.tokens = toks[:]
-                return self.detokenize(self.tokens)
-
-            # берём хвост текущего текста для сравнения
-            tail = self.tokens[-self.max_ol:] if len(self.tokens) > self.max_ol else self.tokens[:]
-            tail_norm = [self.norm_token(t) for t in tail]
-
-            k = self._find_overlap_len(tail_norm, new_norm)
-            if k >= self.min_ol:
-                # сшиваем: перезаписываем хвост (ровно k токенов с конца всего текста)
-                # найдём реальную позицию в полном массиве
-                cut_pos = len(self.tokens) - k
-                if cut_pos < 0: cut_pos = 0
-                # заменяем совпавшую часть на новую версию начала + добавляем остальное
-                self.tokens = self.tokens[:cut_pos] + toks
-            else:
-                # нет надёжного совпадения — дописываем как есть, но мягко: проверим пробел
-                # добавляем разделительный пробел, если нужно
-                if self.tokens and self.tokens[-1] not in "([«" and toks[0] not in ".,!?:;)]}»":
-                    self.tokens.append(" ")
-                self.tokens.extend(toks)
-
-            return self.detokenize(self.tokens)
-
-    def get_text(self) -> str:
-        with self.lock:
-            return self.detokenize(self.tokens)
 
 # ===================== АУДИО БУФЕР =====================
 class AudioBuffer:
@@ -271,23 +181,36 @@ def monitor_buffer(audio_buffer: AudioBuffer, processing_queue: "LatestQueue"):
         audio_buffer.wait_for(chunk_samples)
         chunk = audio_buffer.pop_chunk(CHUNK_DURATION, OVERLAP)
         if chunk is not None and is_speech(chunk):
-            processing_queue.put_latest(chunk)
+            # Кладём (аудио, момент готовности чанка)
+            processing_queue.put_latest((chunk, time.perf_counter()))
 
-def clear_screen():
-    # мягкая очистка экрана (Windows/Linux/macOS)
-    os.system('cls' if os.name == 'nt' else 'clear')
+# Глобальные метрики для показа среднего времени
+EMA_ALPHA = 0.3
+ema_proc_time = None  # будет float в секундах
 
-def asr_worker(proc_q: LatestQueue, asr, aggregator: TokenTranscriptAggregator):
+def asr_worker(proc_q: LatestQueue, asr):
+    global ema_proc_time
     last_text = ""
     last_print_ts = 0.0
+    seq = 0
+
     while True:
         try:
-            audio_chunk = proc_q.get(timeout=1.0)
+            audio_item = proc_q.get(timeout=1.0)
         except queue.Empty:
             continue
 
+        # распаковываем (chunk, t_ready)
+        if isinstance(audio_item, tuple):
+            audio_chunk, t_ready = audio_item
+        else:
+            audio_chunk, t_ready = audio_item, time.perf_counter()
+
         try:
+            t0 = time.perf_counter()
             result = asr({"array": audio_chunk, "sampling_rate": RATE})
+            t1 = time.perf_counter()
+
             text = (result.get("text") or "").strip()
             if not text:
                 continue
@@ -299,17 +222,22 @@ def asr_worker(proc_q: LatestQueue, asr, aggregator: TokenTranscriptAggregator):
             if similar(clean, last_text) and (now - last_print_ts) < PRINT_COOLDOWN:
                 continue
 
-            # агрегируем и получаем ВЕСЬ актуальный текст
-            full_text = aggregator.append(clean)
+            # метрики
+            proc_time = t1 - t0               # чистое время инференса
+            e2e_time = now - t_ready          # от готовности чанка до вывода
+            rtf = proc_time / CHUNK_DURATION  # real-time factor
+            ema_proc_time = proc_time if ema_proc_time is None else (
+                EMA_ALPHA * proc_time + (1 - EMA_ALPHA) * ema_proc_time
+            )
 
+            seq += 1
             last_text = clean
             last_print_ts = now
 
-            # Печатаем итог: очищаем экран и рендерим полный текст
-            clear_screen()
-            print("=== ПОЛНЫЙ ТЕКСТ (онлайн) ===\n")
-            print(full_text)
-            print("\n— перекрытие:", OVERLAP, "сек | окно:", CHUNK_DURATION, "сек")
+            print(
+                f"\n#{seq} ▶ Распознано (3с): {clean}\n"
+                f"   t_proc={proc_time:.3f}s | RTF={rtf:.2f} | t_e2e={e2e_time:.3f}s | avg={ema_proc_time:.3f}s\n"
+            )
 
         except Exception as e:
             print(f"[asr] Ошибка обработки: {e}", file=sys.stderr)
@@ -331,18 +259,14 @@ def choose_device():
         print("Некорректный ввод, использую устройство по умолчанию.")
         return None
 
-# ===================== БЭКЕНДЫ ASR =====================
+# ===================== БЭКЕНД ASR: faster-whisper =====================
 class FasterWhisperWrapper:
-    """Быстрый бэкенд через faster-whisper с защитами от «болтовни» на тишине."""
+    """Быстрый бэкенд через faster-whisper с защитами от «болтовни» на тишине. Torch не требуется."""
     def __init__(self, model_path: str):
         from faster_whisper import WhisperModel
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        if device == "cuda":
-            compute_type = "float16"
-            cpu_threads = None
-        else:
-            compute_type = "int8"  # очень быстро на CPU
-            cpu_threads = max(1, (os.cpu_count() or 4) - 1)
+        device = "cpu"            # без torch
+        compute_type = "int8"     # быстро на CPU
+        cpu_threads = max(1, (os.cpu_count() or 4) - 1)
 
         self.model = WhisperModel(
             model_path,
@@ -371,72 +295,15 @@ class FasterWhisperWrapper:
         text = "".join(seg.text for seg in segments).strip()
         return {"text": text}
 
-def build_transformers_pipeline(model_path: str):
-    from transformers import pipeline, AutoTokenizer, AutoFeatureExtractor
-    device = 0 if torch.cuda.is_available() else -1
-    dtype  = torch.float16 if device == 0 else torch.float32
-
-    # CPU: ограничим потоки → стабильнее и часто быстрее
-    if device == -1:
-        try:
-            torch.set_num_threads(max(1, (os.cpu_count() or 4) - 1))
-            torch.set_num_interop_threads(1)
-        except Exception:
-            pass
-
-    base_id = guess_base_id(model_path)
-    tokenizer = AutoTokenizer.from_pretrained(base_id, use_fast=False)
-    feature_extractor = AutoFeatureExtractor.from_pretrained(base_id)
-
-    asr = pipeline(
-        task="automatic-speech-recognition",
-        model=model_path,
-        tokenizer=tokenizer,
-        feature_extractor=feature_extractor,
-        device=device,
-        dtype=dtype,
-        return_timestamps=False,
-        # без внутреннего chunk_length_s — у нас ровно 3с куски
-    )
-
-    # Фикс языка/задачи через forced_decoder_ids
-    try:
-        forced_ids = tokenizer.get_decoder_prompt_ids(language="ru", task="transcribe")
-    except TypeError:
-        forced_ids = tokenizer.get_decoder_prompt_ids(language="russian", task="transcribe")
-    except Exception:
-        forced_ids = None
-    if forced_ids:
-        gc = asr.model.generation_config
-        gc.forced_decoder_ids = forced_ids
-        if hasattr(gc, "language"): gc.language = None
-        if hasattr(gc, "task"): gc.task = None
-        if hasattr(gc, "is_multilingual"): gc.is_multilingual = True
-
-    # Ограничения генерации → короче и стабильнее, меньше повторов
-    gc = asr.model.generation_config
-    if hasattr(gc, "max_new_tokens"): gc.max_new_tokens = 64
-    if hasattr(gc, "num_beams"): gc.num_beams = 1
-    if hasattr(gc, "do_sample"): gc.do_sample = False
-    if hasattr(gc, "temperature"): gc.temperature = 0.0
-    if hasattr(gc, "length_penalty"): gc.length_penalty = 0.8
-    if hasattr(gc, "no_repeat_ngram_size"): gc.no_repeat_ngram_size = 3
-    if hasattr(gc, "early_stopping"): gc.early_stopping = True
-
-    # Прогрев
-    warm = np.zeros(int(RATE * 0.5), dtype=np.float32)
-    _ = asr({"array": warm, "sampling_rate": RATE})
-    return asr
-
 def load_asr():
-    # Предпочтительно faster-whisper для CPU
     try:
         import faster_whisper  # noqa: F401
-        print("ASR backend: faster-whisper")
+        print("ASR backend: faster-whisper (CPU)")
         return FasterWhisperWrapper(MODEL_PATH)
-    except Exception:
-        print("ASR backend: transformers")
-        return build_transformers_pipeline(MODEL_PATH)
+    except Exception as e:
+        raise RuntimeError(
+            "Нужен пакет faster-whisper. Установи: pip install faster-whisper"
+        ) from e
 
 # ===================== MAIN =====================
 def main():
@@ -445,13 +312,10 @@ def main():
     global audio_buffer
     audio_buffer = AudioBuffer(RATE)
 
-    # общий "живой" транскрипт с автоисправлением хвоста
-    aggregator = TokenTranscriptAggregator(min_overlap_tokens=2, max_overlap_tokens=80)
-
     proc_q = LatestQueue(maxsize=PROC_QUEUE_MAX)
     asr = load_asr()
 
-    threading.Thread(target=asr_worker, args=(proc_q, asr, aggregator), daemon=True).start()
+    threading.Thread(target=asr_worker, args=(proc_q, asr), daemon=True).start()
     threading.Thread(target=monitor_buffer, args=(audio_buffer, proc_q), daemon=True).start()
 
     print("\nНачало записи... Нажмите Ctrl+C для остановки")
@@ -469,8 +333,6 @@ def main():
                 time.sleep(0.1)
     except KeyboardInterrupt:
         print("\nЗавершение записи...")
-        print("\n=== Финальный текст ===\n")
-        print(aggregator.get_text())
     except Exception as e:
         print(f"\nАудио-ошибка: {e}", file=sys.stderr)
 
